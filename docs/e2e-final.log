@@ -1,0 +1,50 @@
+服务健康：{'status': 'ok', 'service': 'booth-panel-planner', 'db': True, 'db_path': '/tmp/booth-e2e/final.db'}
+[PASS] /docs 可访问且为 Swagger UI
+[PASS] /openapi.json 暴露接口
+[PASS] 建单 KEEP_ALL 返回 200
+[PASS] KEEP_ALL 可行且最少揭板=0
+[PASS] 最优铺法为 O1/O2/O3 原位正向 + N9 不用
+[PASS] 旧板保留计数=3
+[PASS] 接缝纹样全部相同
+  并发并报结果：
+    - 左端-板位0-O1: HTTP 200 accepted=True decision=accepted reason=None
+    - 右端-板位2-O3: HTTP 200 accepted=True decision=accepted reason=None
+[PASS] 两端并报：两个请求均受理(200 accepted)
+[PASS] 两端固定记录均落库（位0 O1、位2 O3）
+[PASS] 固定记录带报告人
+[PASS] 受理后给出余下铺法（只剩板位1 O2）
+[PASS] 当前最优揭板数仍为原 C*=0
+[PASS] 中间 O2 报入受理
+[PASS] 整排 3 板全部报完 all_reported=true
+[PASS] 重复同报幂等返回 duplicate
+[PASS] 幂等后固定记录仍为 3 条
+[PASS] 竞争场景建单 C*=0
+  同板位竞争结果：
+    - 同位竞争-X: HTTP 200 accepted=True decision=accepted reason=None
+    - 同位竞争-Y: HTTP 409 accepted=False decision=rejected reason=板位 0 已受理固定为板 X（a_left），该位不能再改报；本次提议（板 Y，朝向 a_left）退回，固定记录不变。
+[PASS] 同一位并发：恰好一个 200 受理、一个 409 退回
+[PASS] 竞争后该位只有 1 条固定记录（唯一约束+事务）
+[PASS] 审计流水含 accepted 与 rejected 各一条
+[PASS] 把关场景建单 C*=0
+[PASS] 抬高揭板数的提议被退回(409 accepted=false)
+[PASS] 退回原因说明 C* 与将变为的揭板数
+[PASS] 退回后 fixed_placements 仍为空（不改固定记录）
+[PASS] 退回提议仍留审计流水(rejected)
+[PASS] /check 试算判定 would_accept=false
+[PASS] /check 不写流水（仍只有 1 条）
+[PASS] 破坏首端纹样的提议被退回并给原因
+[PASS] 再次退回后固定记录仍为空
+[PASS] 不可揭板错位报入被退回并说明原位约束
+[PASS] 三次退回后固定记录仍为空、审计流水为 3 条
+[PASS] 无解单返回 infeasible 且有中文原因
+[PASS] 无解单可从 SQLite 读回
+[PASS] 无解单上报板被 409 拒绝并说明
+[PASS] 中文键名建单成功
+[PASS] 中文朝向“掉头”被识别并按最优掉头处理(C*=1)
+[PASS] /api/jobs 列出存单
+
+存单 ID 状态已写入 /tmp/booth_final_state.json: {'job_keep': 'job-12ee9f0aaf76', 'job_race': 'job-4cfa8cd0d384', 'job_gate': 'job-167bb9675b05', 'job_infeasible': 'job-ea4148a10c26', 'job_chinese': 'job-11ae2964e80a'}
+
+================================================================
+主流程核对：37/37 通过
+端到端场景全部通过 ✅

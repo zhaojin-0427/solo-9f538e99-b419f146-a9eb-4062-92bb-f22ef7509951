@@ -1,0 +1,6 @@
+建单 job-6e4ce0f4a4b9，C*=0，并发 10 路抢板位 0
+HTTP 状态分布: {409: 5, 200: 5}
+决策分布: {'rejected': 5, 'duplicate': 4, 'accepted': 1}
+最终固定: [(0, 'Y', 'worker-5')]
+审计状态分布: {'rejected': 5, 'duplicate': 4, 'accepted': 1}
+并发冲击结果: 通过 ✅

@@ -1,0 +1,26 @@
+services:
+  booth-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: booth-panel-planner:1.0.0
+    container_name: booth-panel-planner
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 存单文件路径；命名卷 booth-data 持久化，容器重建/重启不丢单
+      BOOTH_DB_PATH: /data/booth.db
+      TZ: Asia/Shanghai
+    volumes:
+      - booth-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 6s
+      retries: 6
+
+volumes:
+  booth-data:
+    name: booth-panel-data
