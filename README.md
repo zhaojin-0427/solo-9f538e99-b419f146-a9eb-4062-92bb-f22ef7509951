@@ -4,7 +4,10 @@
 至多 10 块等宽板的两端纹样号（旧板另填原板位、朝向、能否揭下），
 **精确求出揭板最少的铺满铺法**；工人可从两端并发报板，入账时校验
 “仍能按原最少揭板数铺完”才固定，并返回余下铺法；退回的提议只留审计记录，
-不改固定记录。交付可启动的 Docker Compose，交互演示在 `/docs`。
+不改固定记录。另有配套的 **还夹 API**：登记未干板位、登梯板位与至多 8 把夹具，
+对指定在用夹具求“夹卸总次数最少 / 登梯夹卸次数最少”的精确逐步夹卸清单，
+支持按序幂等回报、末步才记归还、中止保留夹位并按实际夹位重开。
+交付可启动的 Docker Compose，交互演示在 `/docs`。
 
 ---
 
@@ -38,23 +41,30 @@
 ```
 /workspace
 ├── app/
-│   ├── main.py        # FastAPI 路由、/docs、报板入账事务编排、根页面、健康检查
-│   ├── schemas.py     # Pydantic 模型 + 中文/别名归一化 + 校验
-│   ├── solver.py      # 精确求解器：子集 DP + 成本模型 + 回溯 + 无解诊断
-│   ├── service.py     # 载荷/行转换、C* 入账不变量判定、工单详情装配
-│   └── storage.py     # SQLite 存单：4 张表、WAL、BEGIN IMMEDIATE、串行锁、重试
+│   ├── main.py            # FastAPI 路由、/docs、报板入账/还夹单事务编排、首页、健康检查
+│   ├── schemas.py         # Pydantic 模型 + 中文/别名归一化 + 校验（排板 + 还夹）
+│   ├── solver.py          # 排板精确求解器：子集 DP + 成本模型 + 回溯 + 无解诊断
+│   ├── service.py         # 排板载荷/行转换、C* 入账不变量判定、工单详情装配
+│   ├── clamp_solver.py    # 还夹精确求解器：Dijkstra 双代价 + 每步未干板覆盖校验
+│   ├── clamp_service.py   # 还夹编排：建单/回报/中止/重开规则与详情装配
+│   └── storage.py         # SQLite 存单：6 张表、WAL、BEGIN IMMEDIATE、串行锁、重试
 ├── tests/
-│   └── test_solver.py # 求解器单测 + 700 组暴力枚举 oracle 对比（可直接运行）
+│   ├── test_solver.py        # 排板求解器单测 + 700 组暴力枚举 oracle 对比
+│   └── test_clamp_solver.py  # 还夹求解器单测 + 400 组双目标暴力 BFS oracle 对比
 ├── scripts/
-│   ├── integration_check.py    # 端到端实测：留旧板/两端并报/竞争/退回/无解/重启持久化
-│   ├── concurrency_stress.py   # 10 路同板位并发冲击
-│   └── demo_curl.sh            # curl 版两端并报演示
+│   ├── integration_check.py      # 排板端到端实测（37 项）
+│   ├── clamp_integration_check.py# 还夹端到端实测（40 项）
+│   ├── concurrency_stress.py     # 排板 10 路同板位并发冲击
+│   ├── demo_curl.sh              # 排板 curl 两端并报演示
+│   └── demo_clamp_curl.sh        # 还夹 curl 演示：换夹/幂等/中止/重开
 ├── docs/
-│   ├── e2e-final.log           # 最终 E2E 37/37 原始输出
-│   ├── solver-tests.log        # 求解器测试输出
-│   ├── demo-curl.log           # curl 两端并报输出
-│   ├── concurrency-stress.log  # 10 路并发冲击输出
-│   └── persistence-final.log  # 杀进程重启后的持久化核对输出
+│   ├── e2e-final.log / solver-tests.log / demo-curl.log
+│   ├── concurrency-stress.log / persistence-final.log
+│   ├── clamp-e2e.log             # 还夹端到端 40/40 原始输出
+│   ├── clamp-concurrency.log     # 还夹并发安全（同步重报/并发建单）
+│   ├── clamp-persistence.log     # 还夹跨进程重启持久化与重开
+│   ├── clamp-abort-reopen.log    # 部分回报后中止、按实际夹位重开
+│   └── demo-clamp-curl.log       # 还夹 curl 演示输出
 ├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt
@@ -76,7 +86,13 @@
 | `POST` | `/api/jobs/{job_id}/reports` | 工人报 `{position, board_id, orientation, reporter?}` 并即时入账 |
 | `POST` | `/api/jobs/{job_id}/check` | 试算提议（**不写任何记录**），返回是否会被受理 |
 | `GET` | `/api/jobs/{job_id}/reports` | 报板审计流水 |
-| `GET` | `/api/demo/examples` | 三套开箱示例载荷与预期结果 |
+| `POST` | `/api/jobs/{job_id}/clamp-orders` | 建还夹单：登记夹具/未干/登梯板位与目标夹具，求逐步夹卸清单 |
+| `GET` | `/api/clamp-orders/{order_id}` | 查还夹单：清单、已完成/剩余动作、状态 |
+| `GET` | `/api/jobs/{job_id}/clamp-orders` | 列工单下全部还夹单（returned/aborted/open） |
+| `POST` | `/api/clamp-orders/{order_id}/actions` | 按序回报一步；重报只记一次，末步才记归还 |
+| `POST` | `/api/clamp-orders/{order_id}/abort` | 中止还夹单，保留已回报夹位 |
+| `POST` | `/api/clamp-orders/{order_id}/reopen` | 按实际夹位重开一张新还夹单 |
+| `GET` | `/api/demo/examples` | 三套排板示例 + 两套还夹示例载荷与预期结果 |
 
 `POST /api/jobs` 规范请求体（也是 /docs 里的示例）：
 
@@ -130,18 +146,94 @@ dp[(已用板集合 mask, 末块板 b, 朝向 o)] = 到达该状态的最小“�
 
 ### 2.3 SQLite 存单与并发
 
-四张表：`jobs`（工单与规格快照、`C*`、状态、原因、初始铺法 JSON）、
+六张表：`jobs`（工单与规格快照、`C*`、状态、原因、初始铺法 JSON）、
 `job_boards`（板件与旧板元数据，`UNIQUE(job_id, board_id)`）、
 `fixed_placements`（受理固定，`UNIQUE(job_id, position)` 与
 `UNIQUE(job_id, board_id)` 双唯一约束）、`reports`（每次报板审计：
-accepted/rejected/duplicate、原因、当时约束最优值）。
+accepted/rejected/duplicate、原因、当时约束最优值）、
+`clamp_orders`（还夹单：夹具登记快照、未干/登梯板位、目标夹具、出单目标、
+逐步清单 JSON、状态 `open/returned/aborted`、已完成序号）、
+`clamp_order_actions`（逐动作回报流水，`UNIQUE(order_id, idem_key)` 幂等键）。
 
 - `PRAGMA journal_mode=WAL`、`busy_timeout=20s`、外键开启；
-- 报板临界区在进程内 `threading.Lock` + SQLite `BEGIN IMMEDIATE` 双保险下串行，
+- 所有写临界区在进程内 `threading.Lock` + SQLite `BEGIN IMMEDIATE` 双保险下串行，
   并对 `database is locked` 有限重试；每个请求独立连接；
 - 因此两端工人（乃至 10 路同时）报板不会写坏记录、不会一位两板/一板两位；
+  还夹单同理：同一工单同时只存在一张 `open` 单，同一步骤并发回报只入账一次；
 - 数据文件在容器内 `/data/booth.db`，由命名卷 `booth-panel-data` 持久化，
   容器重启/重建后存单仍在（已实测杀进程重启核对）。
+
+## 2A. 还夹 API（夹具归还）
+
+### 2A.1 业务规则
+
+- 工长在工单上标出 **未干板位**（胶没干）与 **登梯板位**（作业需登梯）；
+- 登记 **至多 8 把夹具**，每把给 **至多两个可夹板位** 与当前所在板位
+  （不填/`null` = 空闲）；指定一把 **在用** 的目标夹具要归还；
+- 硬约束：
+  - **一把夹具一次只夹一块板**；挪夹必须先卸再夹（拆成“卸”“夹”两个动作，各计一次）；
+  - **每一步做完，每块未干板仍至少有一把夹具夹着**；换夹采用“先上新夹、再卸旧夹”，
+    因此同一板位允许两把夹具短暂双夹（瞬态），旧夹卸下后恢复一位一夹；
+  - 目标夹具的卸下 **只能是清单最后一步**；该步回报后才记为“归还（returned）”；
+- 两种出单目标，单据都同时列出 **夹卸总次数** 与 **登梯夹卸次数** 两项：
+  - `objective=total`：夹卸总次数最少，并列时取登梯次数更少；
+  - `objective=ladder`：登梯板位的夹卸次数最少，并列时取总次数更少。
+- 排不出（如某未干板只有目标夹能夹、夹具可夹板位串成死锁腾不出手）返回
+  `409` 并给中文原因，不落单据。
+
+### 2A.2 精确最优算法（`app/clamp_solver.py`）
+
+状态 = 每把夹具当前板位（`-1` 表示空闲）的元组。每个动作是“某夹夹上某可夹板位”
+或“某夹从板位卸下”，单位代价；在“每步后未干板全覆盖”的可行状态空间内做
+**Dijkstra（字典序双代价：总次数、登梯次数）**，因此对所选目标是精确最优而非启发式。
+目标夹具在搜索中保持原位，找到“卸下它之后未干板仍全覆盖”的最优终态后，
+把“卸目标夹”作为最后一步拼回。夹具 ≤ 8、每把可夹板位 ≤ 2，状态空间很小。
+
+### 2A.3 接口一览
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| `POST` | `/api/jobs/{job_id}/clamp-orders` | 建还夹单，返回逐步清单与两项次数（同工单已有 open 单则 409） |
+| `GET` | `/api/clamp-orders/{order_id}` | 查还夹单：清单、已完成/剩余动作、当前状态 |
+| `GET` | `/api/jobs/{job_id}/clamp-orders` | 列出该工单全部还夹单（含 returned/aborted） |
+| `POST` | `/api/clamp-orders/{order_id}/actions` | 按序回报一步；重报 duplicate 只记一次；末步回报才 returned |
+| `POST` | `/api/clamp-orders/{order_id}/abort` | 中止：保留已回报夹位，旧单置 aborted 不能再推进 |
+| `POST` | `/api/clamp-orders/{order_id}/reopen` | 按中止单保留的实际夹位重排新单（可改目标/出单目标/登记） |
+
+规范请求体（也是 `/docs` 与 `/api/demo/examples` 的示例）：
+
+```json
+{
+  "wet_positions": [0, 1, 2, 3],
+  "ladder_positions": [1],
+  "target_clamp_id": "C1",
+  "objective": "total",
+  "clamps": [
+    {"clamp_id": "C1", "compatible": [0], "position": 0},
+    {"clamp_id": "C2", "compatible": [0, 2], "position": 2},
+    {"clamp_id": "C4", "compatible": [0, 1], "position": 1},
+    {"clamp_id": "C6", "compatible": [2, 3], "position": 3},
+    {"clamp_id": "C5", "compatible": [1], "position": null},
+    {"clamp_id": "C7", "compatible": [3], "position": null}
+  ]
+}
+```
+
+该现场两目标会产生真实分歧：`total` → **4 次 / 登梯 2 次**（经登梯短链），
+`ladder` → **6 次 / 登梯 0 次**（绕开登梯位）。字段同样接受中文键名
+（`未干板位 / 登梯板位 / 目标夹具 / 出单目标 / 夹具编号 / 可夹板位 / 当前板位`）。
+
+### 2A.4 回报、中止与重开语义
+
+- **按序回报**：只接受 `next_step_no` 对应的序号，乱序返回 409 并提示应报第几步；
+- **幂等**：同序号重报返回 `decision:duplicate`，`clamp_order_actions` 上有
+  `UNIQUE(order_id, idem_key)`，并发重报也只入账一次；
+- **末步才归还**：最后一步（卸目标夹）回报前单据始终 `open`，回报成功才置
+  `returned`；归还后再回报返回 409；
+- **中止**：`abort` 保留全部已完成动作对应的实际夹位，旧单 `aborted` 且不能再推进；
+- **重开**：从旧单的夹具登记出发，顺序重放已完成动作还原“当前实际夹位”，
+  以此为新初始现场重新 Dijkstra 求解；已部分完成的单据重开后清单会变短
+  （实测 6 步单做 3 步后中止，重开只剩 3 步）。
 
 ## 3. 启动方式
 
@@ -187,9 +279,13 @@ BOOTH_DB_PATH=/tmp/booth.db python3 -m uvicorn app.main:app --host 0.0.0.0 --por
 
 ```bash
 bash scripts/demo_curl.sh                      # curl 两端并报
-python3 scripts/integration_check.py           # 37 项端到端核对
+python3 scripts/integration_check.py           # 37 项排板端到端核对
 python3 scripts/concurrency_stress.py          # 10 路同位并发冲击
-python3 tests/test_solver.py                   # 求解器 + 700 组暴力 oracle
+python3 tests/test_solver.py                   # 排板求解器 + 700 组暴力 oracle
+
+bash scripts/demo_clamp_curl.sh                # 还夹：换夹/幂等/中止/重开
+python3 scripts/clamp_integration_check.py     # 40 项还夹端到端核对
+python3 tests/test_clamp_solver.py             # 还夹求解器 + 400 组双目标暴力 oracle
 ```
 
 ## 4. 实测结果（交付前已执行）
@@ -240,10 +336,34 @@ python3 tests/test_solver.py                   # 求解器 + 700 组暴力 oracl
    `kill` 掉 uvicorn 进程，用同一 `final.db` 重新启动，
    `--check-persistence` 5 项核对全部 PASS：3 条固定+流水、竞争单
    1 固定/2 流水、把关单 0 固定/3 退回流水、无解单状态原因、中文单结果均在。
-6. **交付物核对**：`python3 -m py_compile` 覆盖 `app/`、`scripts/`、`tests/`
-   全部通过；`docker-compose.yml` 通过 YAML 解析与端口/卷/环境/健康检查断言；
-   `Dockerfile` 关键指令（3.11-slim、requirements 先装、COPY app、EXPOSE 8000、
-   uvicorn CMD、healthcheck）核对无误。
+6. **还夹求解器正确性**（`python3 tests/test_clamp_solver.py`，退出码 0）：
+   8 组测试覆盖基本换夹、两目标真实分歧（4 次/登梯 2 vs 6 次/登梯 0）、
+   同总次数 tie-break、目标夹在登梯位、静态不可保与动态死锁两类无解、
+   登记校验；并用暴力 BFS 对 **400 组随机实例做双目标 oracle 对比，全部一致**，
+   返回清单经独立复验（动作合法、每步未干板全覆盖、目标最后一步才归还）。
+7. **还夹端到端**（`docs/clamp-e2e.log`）：
+   `python3 scripts/clamp_integration_check.py` → **40/40 PASS，退出码 0**。
+   关键结果：
+   - `total` 单 4 次/登梯 2、`ladder` 单 6 次/登梯 0，清单末步均为卸目标夹，
+     每步附 `wet_coverage` 快照且未干板全程有夹；
+   - 乱序回报 409 并提示应报第 1 步；逐步回报在末步前始终 `open`、末步才
+     `returned`；每步重报均 `duplicate` 且流水不重复；归还后再回报 409；
+   - 同一工单重复建单 409；目标夹具空闲、夹具超 8、可夹板位超 2 均 422 中文原因；
+     未干板只有目标夹能夹排不出，409 且原因含“排不出”；
+   - 中止保留已回报夹位、旧单不能再推进、重复中止 409；重开生成新 `open` 单并可改
+     `total/ladder`；工单列表同时含 returned/aborted/open；未知工单/还夹单 404。
+8. **还夹并发安全**（`docs/clamp-concurrency.log`）：8 路屏障齐发回报同一步
+   → 恰 1 个 accepted、7 个 duplicate，流水仅 1 条；上一张归还后 6 路并发建单
+   → 恰 1 张 200、5 张 409，在办 open 单始终只有 1 张，无 5xx。
+9. **还夹持久化与中止重开**（`docs/clamp-persistence.log`、
+   `docs/clamp-abort-reopen.log`）：新进程指向同一 SQLite 文件后，
+   returned/aborted/open 状态、原因、已完成序号与动作流水均保留；
+   有在办单时重开被 409，中止后重开成功。部分回报（6 步单做 3 步）后中止，
+   重开按实际夹位重排出 **3 步** 新单并能正常归还。
+10. **交付物核对**：`python3 -m py_compile` 覆盖 `app/`、`scripts/`、`tests/`
+    全部通过；`docker-compose.yml` 通过 YAML 解析与端口/卷/环境/健康检查断言；
+    `Dockerfile` 关键指令（3.11-slim、requirements 先装、COPY app、EXPOSE 8000、
+    uvicorn CMD、healthcheck）核对无误。
 
 ## 5. 待补事项 / 已知限制
 
@@ -267,6 +387,13 @@ python3 tests/test_solver.py                   # 求解器 + 700 组暴力 oracl
    而不是直接改 `fixed_placements`。
 5. 测试以零依赖标准库脚本 + 可直接运行的求解器测试为主，未引入 pytest；
    如需纳入 CI，可加 `pytest` 与 `httpx` 的 TestClient 用例
-   （`scripts/integration_check.py` 已是完整黑盒回归）。
+   （`scripts/integration_check.py` 与 `scripts/clamp_integration_check.py`
+   已是完整黑盒回归）。
 6. 纹样号按字符串归一比较（数字与数字串等价）；若业务上纹样号是带前导零
    的编码（如 `"01"` 与 `1` 需区分），应在 `canon_pattern` 中改为保留原始字面值。
+7. 还夹规划假设板位号在工单 `positions` 范围内、夹具可夹板位登记稳定；
+   “同板双夹”仅作为换夹瞬态允许，单据不会输出长期双夹的终态。若现场允许一把夹具
+   同时夹多块板、或板位在作业中临时增减，需要扩展状态编码与登记模型。
+8. 还夹求解器面向题面规模（≤8 把夹具、每把 ≤2 个可夹板位）做 Dijkstra 精确搜索；
+   若未来放宽夹具/板位上限导致状态空间膨胀，可改用 A*（以“未接替的未干板数”为启发）
+   或按连通分量分治，当前规模下无需引入。

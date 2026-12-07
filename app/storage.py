@@ -1,17 +1,19 @@
 """SQLite 存单存储。
 
-四张表：
+六张表：
 * ``jobs``             一排板的工单（规格快照、原最优最少揭板数 C*、状态）
 * ``job_boards``       工单内的板件（含旧板元数据）
 * ``fixed_placements`` 已受理固定的板位记录（唯一约束：一位一板、一板一位）
 * ``reports``          工人每次报板的审计记录（accepted / rejected / duplicate）
+* ``clamp_orders``     还夹单：夹具登记快照、未干/登梯板位、目标夹具、出单目标、状态
+* ``clamp_order_actions`` 还夹单逐动作回报流水（含幂等键，重报只记一次）
 
 并发策略：
 * 每个请求使用独立连接；
 * ``PRAGMA journal_mode=WAL`` + ``busy_timeout``；
-* 报板入账在进程内 ``threading.Lock`` 与 SQLite ``BEGIN IMMEDIATE`` 双保险下串行化，
-  并对 ``database is locked`` 做有限重试，保证两端同时报板时不会写坏记录、
-  也不会出现同一板位/板号被固定两次。
+* 所有写操作在进程内 ``threading.Lock`` 与 SQLite ``BEGIN IMMEDIATE`` 双保险下串行化，
+  并对 ``database is locked`` 做有限重试，保证并发回报不会写坏记录、
+  同一工单同时只存在一张在办还夹单、同一动作的重报只入账一次。
 """
 
 from __future__ import annotations
@@ -84,14 +86,54 @@ CREATE TABLE IF NOT EXISTS reports (
     created_at                TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
 
+CREATE TABLE IF NOT EXISTS clamp_orders (
+    id                  TEXT PRIMARY KEY,
+    job_id              TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    target_clamp_id     TEXT NOT NULL,
+    objective           TEXT NOT NULL,                 -- total / ladder
+    status              TEXT NOT NULL,                 -- open / returned / aborted
+    wet_positions_json  TEXT NOT NULL,
+    ladder_positions_json TEXT NOT NULL,
+    clamps_json         TEXT NOT NULL,                 -- 建单时夹具登记快照
+    plan_json           TEXT NOT NULL,                 -- 求解出的逐步清单
+    total_actions       INTEGER NOT NULL,
+    ladder_actions      INTEGER NOT NULL,
+    next_step_no        INTEGER NOT NULL DEFAULT 1,    -- 下一个待回报动作序号
+    last_completed_step INTEGER NOT NULL DEFAULT 0,    -- 已完成的最大序号
+    reason              TEXT,                          -- 中止原因 / 排不出原因
+    created_at          TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    updated_at          TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS clamp_order_actions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id      TEXT NOT NULL REFERENCES clamp_orders(id) ON DELETE CASCADE,
+    step_no       INTEGER NOT NULL,
+    action        TEXT NOT NULL,                       -- 夹 / 卸
+    clamp_id      TEXT NOT NULL,
+    position      INTEGER,
+    ladder        INTEGER NOT NULL DEFAULT 0,
+    status        TEXT NOT NULL,                       -- completed / duplicate
+    reporter      TEXT,
+    idem_key      TEXT NOT NULL,                       -- 幂等键：order_id + step_no
+    created_at    TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    UNIQUE(order_id, idem_key)
+);
+
 CREATE INDEX IF NOT EXISTS idx_job_boards_job ON job_boards(job_id);
 CREATE INDEX IF NOT EXISTS idx_fixed_job ON fixed_placements(job_id);
 CREATE INDEX IF NOT EXISTS idx_reports_job ON reports(job_id);
+CREATE INDEX IF NOT EXISTS idx_clamp_orders_job ON clamp_orders(job_id);
+CREATE INDEX IF NOT EXISTS idx_clamp_actions_order ON clamp_order_actions(order_id);
 """
 
 
 def new_job_id() -> str:
     return "job-" + uuid.uuid4().hex[:12]
+
+
+def new_clamp_order_id() -> str:
+    return "clamp-" + uuid.uuid4().hex[:12]
 
 
 class Storage:
@@ -214,6 +256,10 @@ class Storage:
         reports = [dict(r) for r in conn.execute(
             "SELECT * FROM reports WHERE job_id=? ORDER BY id DESC", (row["id"],)
         )]
+        clamp_orders = [dict(r) for r in conn.execute(
+            "SELECT * FROM clamp_orders WHERE job_id=? ORDER BY created_at DESC, id DESC",
+            (row["id"],),
+        )]
         return {
             "id": row["id"],
             "created_at": row["created_at"],
@@ -230,6 +276,7 @@ class Storage:
             "boards": boards,
             "fixed_placements": fixed,
             "reports": reports,
+            "clamp_orders": clamp_orders,
         }
 
     def list_jobs(self, limit: int = 100) -> list[dict[str, Any]]:
@@ -285,3 +332,148 @@ class Storage:
             "UPDATE jobs SET updated_at=datetime('now','localtime') WHERE id=?",
             (job_id,),
         )
+
+    # ---- 还夹单 -----------------------------------------------------------
+
+    def insert_clamp_order(
+        self, conn: sqlite3.Connection, *, order_id: str, job_id: str,
+        target_clamp_id: str, objective: str, wet_positions: list[int],
+        ladder_positions: list[int], clamps_snapshot: list[dict[str, Any]],
+        plan: list[dict[str, Any]], total_actions: int, ladder_actions: int,
+    ) -> None:
+        conn.execute(
+            """INSERT INTO clamp_orders
+               (id, job_id, target_clamp_id, objective, status, wet_positions_json,
+                ladder_positions_json, clamps_json, plan_json, total_actions,
+                ladder_actions, next_step_no, last_completed_step)
+               VALUES (?,?,?,?,'open',?,?,?,?,?,?,1,0)""",
+            (
+                order_id, job_id, target_clamp_id, objective,
+                json.dumps(wet_positions, ensure_ascii=False),
+                json.dumps(ladder_positions, ensure_ascii=False),
+                json.dumps(clamps_snapshot, ensure_ascii=False),
+                json.dumps(plan, ensure_ascii=False),
+                total_actions, ladder_actions,
+            ),
+        )
+
+    def get_clamp_order_row(
+        self, conn: sqlite3.Connection, order_id: str
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT * FROM clamp_orders WHERE id=?", (order_id,)
+        ).fetchone()
+
+    def get_clamp_order(self, order_id: str) -> dict[str, Any] | None:
+        conn = self.connect()
+        try:
+            row = self.get_clamp_order_row(conn, order_id)
+            if row is None:
+                return None
+            return self._clamp_order_to_dict(conn, row)
+        finally:
+            conn.close()
+
+    def list_clamp_order_rows(
+        self, conn: sqlite3.Connection, job_id: str
+    ) -> list[sqlite3.Row]:
+        return list(conn.execute(
+            "SELECT * FROM clamp_orders WHERE job_id=? ORDER BY created_at DESC, id DESC",
+            (job_id,),
+        ))
+
+    def find_open_clamp_order_row(
+        self, conn: sqlite3.Connection, job_id: str
+    ) -> sqlite3.Row | None:
+        """同一工单同时只允许一张在办（open）还夹单。"""
+        return conn.execute(
+            "SELECT * FROM clamp_orders WHERE job_id=? AND status='open' LIMIT 1",
+            (job_id,),
+        ).fetchone()
+
+    def list_clamp_actions(
+        self, conn: sqlite3.Connection, order_id: str
+    ) -> list[sqlite3.Row]:
+        return list(conn.execute(
+            "SELECT * FROM clamp_order_actions WHERE order_id=? ORDER BY id",
+            (order_id,),
+        ))
+
+    def get_clamp_action(
+        self, conn: sqlite3.Connection, order_id: str, idem_key: str
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT * FROM clamp_order_actions WHERE order_id=? AND idem_key=?",
+            (order_id, idem_key),
+        ).fetchone()
+
+    def insert_clamp_action(
+        self, conn: sqlite3.Connection, *, order_id: str, step_no: int,
+        action: str, clamp_id: str, position: int | None, ladder: bool,
+        status: str, reporter: str | None, idem_key: str,
+    ) -> int:
+        cur = conn.execute(
+            """INSERT INTO clamp_order_actions
+               (order_id, step_no, action, clamp_id, position, ladder, status,
+                reporter, idem_key)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (order_id, step_no, action, clamp_id, position, 1 if ladder else 0,
+             status, reporter, idem_key),
+        )
+        return int(cur.lastrowid)
+
+    def advance_clamp_order(
+        self, conn: sqlite3.Connection, order_id: str, step_no: int,
+        new_status: str | None = None,
+    ) -> None:
+        """推进已完成序号；末步完成时由调用方指定 new_status='returned'。"""
+        if new_status is not None:
+            conn.execute(
+                """UPDATE clamp_orders
+                   SET last_completed_step=?, next_step_no=? + 1, status=?,
+                       updated_at=datetime('now','localtime')
+                   WHERE id=?""",
+                (step_no, step_no, new_status, order_id),
+            )
+        else:
+            conn.execute(
+                """UPDATE clamp_orders
+                   SET last_completed_step=?, next_step_no=? + 1,
+                       updated_at=datetime('now','localtime')
+                   WHERE id=?""",
+                (step_no, step_no, order_id),
+            )
+
+    def abort_clamp_order(
+        self, conn: sqlite3.Connection, order_id: str, reason: str | None
+    ) -> None:
+        conn.execute(
+            """UPDATE clamp_orders
+               SET status='aborted', reason=?, updated_at=datetime('now','localtime')
+               WHERE id=?""",
+            (reason, order_id),
+        )
+
+    def _clamp_order_to_dict(
+        self, conn: sqlite3.Connection, row: sqlite3.Row
+    ) -> dict[str, Any]:
+        actions = [dict(r) for r in self.list_clamp_actions(conn, row["id"])]
+        return {
+            "id": row["id"],
+            "job_id": row["job_id"],
+            "target_clamp_id": row["target_clamp_id"],
+            "objective": row["objective"],
+            "status": row["status"],
+            "wet_positions": json.loads(row["wet_positions_json"]),
+            "ladder_positions": json.loads(row["ladder_positions_json"]),
+            "clamps": json.loads(row["clamps_json"]),
+            "plan": json.loads(row["plan_json"]),
+            "total_actions": row["total_actions"],
+            "ladder_actions": row["ladder_actions"],
+            "next_step_no": row["next_step_no"],
+            "last_completed_step": row["last_completed_step"],
+            "reason": row["reason"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "actions": actions,
+        }

@@ -14,18 +14,40 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from .schemas import DryRunIn, JobCreate, ReportIn
+from .schemas import (
+    ClampAbortIn,
+    ClampActionIn,
+    ClampOrderIn,
+    ClampReopenIn,
+    DryRunIn,
+    JobCreate,
+    ReportIn,
+)
+from .clamp_service import (
+    STATUS_ABORTED,
+    STATUS_OPEN,
+    STATUS_RETURNED,
+    build_order_plan,
+    clamps_snapshot,
+    current_clamps_from_order,
+    expected_step,
+    objective_code,
+    order_detail,
+    validate_before_create,
+)
+from .clamp_solver import OBJECTIVE_LABELS, plan_clamp_return
 from .service import (
     board_records_from_payload,
     build_job_detail,
     evaluate_proposal,
 )
 from .solver import Board, OrientationError, canon_pattern, normalize_orientation, solve_layout
-from .storage import Storage, new_job_id
+from .storage import Storage, new_clamp_order_id, new_job_id
 
 DB_PATH = os.environ.get("BOOTH_DB_PATH", "data/booth.db")
 storage = Storage(DB_PATH)
@@ -46,6 +68,7 @@ app = FastAPI(
     openapi_tags=[
         {"name": "工单", "description": "创建排板工单、查询存单与铺法"},
         {"name": "报板入账", "description": "工人报板位/板号/朝向，并发安全的受理与退回"},
+        {"name": "还夹单", "description": "夹具归还：建单、逐步回报、中止与重开"},
         {"name": "演示", "description": "开箱即用的示例载荷"},
         {"name": "系统", "description": "健康检查与首页"},
     ],
@@ -57,6 +80,26 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """把 pydantic 结构错误收敛成统一中文 reason（含模型内自定义 ValueError）。"""
+    reasons: list[str] = []
+    for err in exc.errors():
+        msg = err.get("msg", "")
+        ctx = err.get("ctx") or {}
+        # 模型级自定义校验抛出的 ValueError，msg 即中文原因
+        if "value_error" in err.get("type", ""):
+            raw = ctx.get("error", msg)
+            reasons.append(str(raw).removeprefix("ValueError: "))
+        else:
+            loc = ".".join(str(x) for x in err.get("loc", []) if x != "body")
+            reasons.append(f"{loc}：{msg}" if loc else msg)
+    return JSONResponse(status_code=422, content={
+        "accepted": False,
+        "reason": "；".join(dict.fromkeys(reasons)) or "请求字段校验未通过",
+    })
 
 
 # ---- 示例载荷（/docs “Try it out” 可直接用） -------------------------------
@@ -135,6 +178,14 @@ h1{font-size:28px} a{color:#2563eb} code{background:#f3f4f6;padding:2px 6px;bord
 <li><a href="/redoc">ReDoc 文档</a></li><li><a href="/health">/health 健康检查</a></li>
 <li><a href="/api/demo/examples">/api/demo/examples 示例载荷</a></li>
 <li><a href="/api/jobs">/api/jobs 已有存单</a></li></ul>
+<div class="card"><b>还夹 API（夹具归还）</b>
+<ol><li>先 <code>POST /api/jobs</code> 建排板工单，再 <code>POST /api/jobs/{job_id}/clamp-orders</code>
+登记未干板位、登梯板位、至多 8 把夹具（每把至多两个可夹板位）与要归还的在用夹具，
+选 <code>total</code>（夹卸总次数最少）或 <code>ladder</code>（登梯夹卸次数最少）出单。</li>
+<li>凭单逐步 <code>POST /api/clamp-orders/{order_id}/actions</code> 回报；
+重报只记一次，最后一步（卸目标夹）回报后才记为归还。</li>
+<li>需要中止用 <code>POST /api/clamp-orders/{order_id}/abort</code>，
+保留已回报夹位；再用 <code>POST /api/clamp-orders/{order_id}/reopen</code> 按实际夹位重排。</li></ol></div>
 <div class="card"><b>最快演示</b>
 <ol><li>打开 <code>/docs</code> → <code>POST /api/jobs</code> → 点 “Try it out”，
 请求体可直接用 <code>DEMO_KEEP_ALL</code>（三块旧板全部保留，最少揭板 0）。</li>
@@ -168,6 +219,21 @@ def demo_examples() -> dict[str, Any]:
             "description": "2 板位：两板中间纹样 2≠3，接缝不通，返回无解原因。",
             "request": DEMO_INFEASIBLE,
             "expected_status": "infeasible",
+        },
+        "DEMO_CLAMP_ORDER_TOTAL": {
+            "description": "还夹单（total）：4 块未干板、板位1 需登梯；目标夹 C1 在板位0。"
+                           "经登梯短链 4 次完成（登梯 2 次），末步卸 C1 才归还。",
+            "endpoint": "POST /api/jobs/{job_id}/clamp-orders",
+            "request": DEMO_CLAMP_ORDER,
+            "expected_total_actions": 4,
+            "expected_ladder_actions": 2,
+        },
+        "DEMO_CLAMP_ORDER_LADDER": {
+            "description": "同一现场改 ladder 出单：绕开登梯位，6 次完成、登梯 0 次。",
+            "endpoint": "POST /api/jobs/{job_id}/clamp-orders",
+            "request": {**DEMO_CLAMP_ORDER, "objective": "ladder"},
+            "expected_total_actions": 6,
+            "expected_ladder_actions": 0,
         },
     }
 
@@ -483,6 +549,400 @@ def list_reports(job_id: str) -> dict[str, Any]:
     if job is None:
         raise HTTPException(status_code=404, detail=f"存单 {job_id} 不存在")
     return {"job_id": job_id, "reports": job["reports"]}
+
+
+# ---- 还夹单 ---------------------------------------------------------------
+
+# /docs “Try it out” 可直接使用的还夹示例
+DEMO_CLAMP_ORDER = {
+    "wet_positions": [0, 1, 2, 3],
+    "ladder_positions": [1],
+    "target_clamp_id": "C1",
+    "objective": "total",
+    "clamps": [
+        {"clamp_id": "C1", "compatible": [0], "position": 0},
+        {"clamp_id": "C2", "compatible": [0, 2], "position": 2},
+        {"clamp_id": "C4", "compatible": [0, 1], "position": 1},
+        {"clamp_id": "C6", "compatible": [2, 3], "position": 3},
+        {"clamp_id": "C5", "compatible": [1], "position": None},
+        {"clamp_id": "C7", "compatible": [3], "position": None},
+    ],
+}
+
+
+@app.post(
+    "/api/jobs/{job_id}/clamp-orders",
+    tags=["还夹单"],
+    summary="建还夹单：登记夹具/未干/登梯板位与目标夹具，求精确最优逐步夹卸清单",
+    responses={
+        200: {"description": "排单成功，返回逐步清单与两项次数"},
+        404: {"description": "工单不存在"},
+        409: {"description": "该工单已有在办还夹单，或当前条件排不出（附原因）"},
+        422: {"description": "登记字段非法（夹具数、可夹板位数、板位越界、目标空闲等）"},
+    },
+    openapi_extra={
+        "requestBody": {
+            "content": {
+                "application/json": {
+                    "examples": {
+                        "夹卸总次数最少": {"summary": "total：经登梯短链", "value": DEMO_CLAMP_ORDER},
+                        "登梯次数最少": {
+                            "summary": "ladder：绕开登梯位",
+                            "value": {**DEMO_CLAMP_ORDER, "objective": "ladder"},
+                        },
+                        "中文键名": {
+                            "summary": "也接受中文键名",
+                            "value": {
+                                "未干板位": [0, 1], "登梯板位": [1],
+                                "目标夹具": "C1", "出单目标": "总次数最少",
+                                "夹具": [
+                                    {"夹具编号": "C1", "可夹板位": [0], "当前板位": 0},
+                                    {"夹具编号": "C2", "可夹板位": [0, 1], "当前板位": 1},
+                                    {"夹具编号": "C3", "可夹板位": [0], "当前板位": None},
+                                ],
+                            },
+                        },
+                    }
+                }
+            }
+        }
+    },
+)
+def create_clamp_order(job_id: str, body: ClampOrderIn) -> JSONResponse:
+    pre_job = storage.get_job(job_id)
+    if pre_job is None:
+        raise HTTPException(status_code=404, detail=f"存单 {job_id} 不存在")
+    n_positions = int(pre_job["positions"])
+
+    # 事务前字段/规则校验（不写库）
+    _clamps, diag, objective = validate_before_create(body, n_positions)
+    if diag:
+        return JSONResponse(status_code=422, content={
+            "job_id": job_id, "accepted": False, "reason": "；".join(diag),
+        })
+
+    with storage.immediate_transaction() as conn:
+        if storage.get_job_row(conn, job_id) is None:
+            raise HTTPException(status_code=404, detail=f"存单 {job_id} 不存在")
+        if storage.find_open_clamp_order_row(conn, job_id) is not None:
+            return JSONResponse(status_code=409, content={
+                "job_id": job_id, "accepted": False,
+                "reason": "同一工单同时只允许一张在办（open）还夹单；请先把当前单据"
+                          "回报完成或中止后再建新单。",
+            })
+
+        _specs, result = build_order_plan(body, n_positions)
+        if not result.feasible:
+            # 排不出：不落 clamp_orders，直接 409 并说明原因
+            return JSONResponse(status_code=409, content={
+                "job_id": job_id, "accepted": False, "feasible": False,
+                "reason": "；".join(result.diagnostics),
+            })
+
+        order_id = new_clamp_order_id()
+        storage.insert_clamp_order(
+            conn,
+            order_id=order_id,
+            job_id=job_id,
+            target_clamp_id=body.target_clamp_id.strip(),
+            objective=objective,
+            wet_positions=sorted(set(body.wet_positions)),
+            ladder_positions=sorted(set(body.ladder_positions)),
+            clamps_snapshot=clamps_snapshot(body),
+            plan=result.to_steps(),
+            total_actions=result.total_actions,
+            ladder_actions=result.ladder_actions,
+        )
+        storage.touch_job(conn, job_id)
+
+    order = storage.get_clamp_order(order_id)
+    assert order is not None
+    detail = order_detail(order)
+    return JSONResponse(status_code=200, content={
+        "order_id": order_id, "job_id": job_id, "accepted": True, "status": STATUS_OPEN,
+        "objective": objective,
+        "total_actions": detail["total_actions"],
+        "ladder_actions": detail["ladder_actions"],
+        "order": detail,
+    })
+
+
+@app.get(
+    "/api/clamp-orders/{order_id}",
+    tags=["还夹单"],
+    summary="查询还夹单：清单、已完成/剩余动作、当前状态",
+)
+def get_clamp_order(order_id: str) -> dict[str, Any]:
+    order = storage.get_clamp_order(order_id)
+    if order is None:
+        raise HTTPException(status_code=404, detail=f"还夹单 {order_id} 不存在")
+    return order_detail(order)
+
+
+@app.get(
+    "/api/jobs/{job_id}/clamp-orders",
+    tags=["还夹单"],
+    summary="列出某工单下全部还夹单（含已归还/已中止）",
+)
+def list_clamp_orders(job_id: str) -> dict[str, Any]:
+    job = storage.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"存单 {job_id} 不存在")
+    conn = storage.connect()
+    try:
+        rows = storage.list_clamp_order_rows(conn, job_id)
+        orders = [order_detail(storage._clamp_order_to_dict(conn, r)) for r in rows]
+    finally:
+        conn.close()
+    return {"job_id": job_id, "clamp_orders": orders}
+
+
+@app.post(
+    "/api/clamp-orders/{order_id}/actions",
+    tags=["还夹单"],
+    summary="凭单按序回报完成的夹/卸动作；重报只记一次，末步回报后才记为归还",
+    responses={
+        200: {"description": "动作受理（或幂等重复），返回推进后的单据"},
+        404: {"description": "还夹单不存在"},
+        409: {"description": "单据已归还/已中止，或回报序号与清单下一动不符"},
+        422: {"description": "序号非法"},
+    },
+)
+def report_clamp_action(order_id: str, body: ClampActionIn) -> JSONResponse:
+    pre = storage.get_clamp_order(order_id)
+    if pre is None:
+        raise HTTPException(status_code=404, detail=f"还夹单 {order_id} 不存在")
+
+    with storage.immediate_transaction() as conn:
+        row = storage.get_clamp_order_row(conn, order_id)
+        if row is None:  # pragma: no cover - 防御
+            raise HTTPException(status_code=404, detail=f"还夹单 {order_id} 不存在")
+        order = storage._clamp_order_to_dict(conn, row)
+
+        if order["status"] != STATUS_OPEN:
+            return JSONResponse(status_code=409, content={
+                "order_id": order_id, "accepted": False, "status": order["status"],
+                "reason": f"还夹单当前状态为 {order['status']}，旧单不能再推进；"
+                          "如需继续，请按当前实际夹位调用重开接口。",
+            })
+
+        idem_key = str(body.step_no)
+        existing = storage.get_clamp_action(conn, order_id, idem_key)
+        if existing is not None:
+            # 重报只记一次：返回幂等结果，不新增流水、不推进
+            return JSONResponse(status_code=200, content={
+                "order_id": order_id, "accepted": True, "decision": "duplicate",
+                "status": order["status"], "step_no": body.step_no,
+                "reason": "该序号动作已回报过，重报只记一次，未重复入账。",
+                "order": order_detail(storage._clamp_order_to_dict(conn, row)),
+            })
+
+        expected = expected_step(order, body.step_no)
+        if expected is None or body.step_no != order["next_step_no"]:
+            want = order["next_step_no"]
+            return JSONResponse(status_code=409, content={
+                "order_id": order_id, "accepted": False, "status": STATUS_OPEN,
+                "reason": f"须按清单顺序回报：当前应回报第 {want} 步，"
+                          f"却收到第 {body.step_no} 步；请先回报第 {want} 步。",
+                "next_action": order_detail(order)["next_action"],
+            })
+
+        storage.insert_clamp_action(
+            conn,
+            order_id=order_id,
+            step_no=expected["step_no"],
+            action=expected["action"],
+            clamp_id=expected["clamp_id"],
+            position=expected["position"],
+            ladder=bool(expected["ladder"]),
+            status="completed",
+            reporter=body.reporter,
+            idem_key=idem_key,
+        )
+
+        is_final = expected["step_no"] >= order["total_actions"]
+        if is_final:
+            # 最后一步（卸目标夹）回报后才记为归还
+            storage.advance_clamp_order(conn, order_id, expected["step_no"],
+                                        new_status=STATUS_RETURNED)
+        else:
+            storage.advance_clamp_order(conn, order_id, expected["step_no"])
+
+        fresh_row = storage.get_clamp_order_row(conn, order_id)
+        fresh = storage._clamp_order_to_dict(conn, fresh_row)
+        result_status = fresh["status"]
+        detail = order_detail(fresh)
+
+    return JSONResponse(status_code=200, content={
+        "order_id": order_id, "accepted": True, "decision": "accepted",
+        "status": result_status,
+        "completed_action": {
+            "step_no": expected["step_no"], "action": expected["action"],
+            "clamp_id": expected["clamp_id"], "position": expected["position"],
+            "ladder": expected["ladder"],
+        },
+        "returned": result_status == STATUS_RETURNED,
+        "next_action": detail["next_action"],
+        "remaining_steps": detail["remaining_steps"],
+        "order": detail,
+    })
+
+
+@app.post(
+    "/api/clamp-orders/{order_id}/abort",
+    tags=["还夹单"],
+    summary="中止还夹单：保留已回报夹位，旧单置 aborted 且不能再推进",
+)
+def abort_clamp_order(order_id: str, body: ClampAbortIn) -> JSONResponse:
+    pre = storage.get_clamp_order(order_id)
+    if pre is None:
+        raise HTTPException(status_code=404, detail=f"还夹单 {order_id} 不存在")
+
+    with storage.immediate_transaction() as conn:
+        row = storage.get_clamp_order_row(conn, order_id)
+        if row is None:  # pragma: no cover
+            raise HTTPException(status_code=404, detail=f"还夹单 {order_id} 不存在")
+        order = storage._clamp_order_to_dict(conn, row)
+        if order["status"] != STATUS_OPEN:
+            return JSONResponse(status_code=409, content={
+                "order_id": order_id, "accepted": False, "status": order["status"],
+                "reason": f"还夹单已是 {order['status']} 状态，不能中止。",
+            })
+        storage.abort_clamp_order(conn, order_id, body.reason)
+        fresh = storage._clamp_order_to_dict(
+            conn, storage.get_clamp_order_row(conn, order_id))
+        detail = order_detail(fresh)
+
+    return JSONResponse(status_code=200, content={
+        "order_id": order_id, "accepted": True, "status": STATUS_ABORTED,
+        "reason": body.reason,
+        "kept_completed_steps": detail["completed_steps"],
+        "note": "已回报的夹位均保留；旧单不能再推进，可调用重开接口按实际夹位排新单。",
+        "order": detail,
+    })
+
+
+@app.post(
+    "/api/clamp-orders/{order_id}/reopen",
+    tags=["还夹单"],
+    summary="重开：按中止单保留的实际夹位重新求解一张新还夹单（可换出单目标/登记）",
+    responses={
+        200: {"description": "重排成功，返回新单据"},
+        404: {"description": "原还夹单不存在"},
+        409: {"description": "原单仍在办（须先中止）或当前实际夹位排不出"},
+    },
+)
+def reopen_clamp_order(order_id: str, body: ClampReopenIn | None = None) -> JSONResponse:
+    pre = storage.get_clamp_order(order_id)
+    if pre is None:
+        raise HTTPException(status_code=404, detail=f"还夹单 {order_id} 不存在")
+
+    with storage.immediate_transaction() as conn:
+        row = storage.get_clamp_order_row(conn, order_id)
+        if row is None:  # pragma: no cover
+            raise HTTPException(status_code=404, detail=f"还夹单 {order_id} 不存在")
+        old = storage._clamp_order_to_dict(conn, row)
+        job_row = storage.get_job_row(conn, old["job_id"])
+        n_positions = int(job_row["n_positions"]) if job_row is not None else None
+
+        if old["status"] == STATUS_OPEN:
+            return JSONResponse(status_code=409, content={
+                "order_id": order_id, "accepted": False,
+                "reason": "原还夹单仍在办，重开前请先中止；同一工单同时只允许一张在办单。",
+            })
+        if storage.find_open_clamp_order_row(conn, old["job_id"]) is not None:
+            return JSONResponse(status_code=409, content={
+                "order_id": order_id, "accepted": False,
+                "reason": "该工单已存在另一张在办还夹单，不能再重开。",
+            })
+
+        # 请求体给了完整新登记则整体替换；否则按原单保留的实际夹位与原参数重排。
+        provided_new = body is not None and body.clamps is not None
+        if provided_new:
+            try:
+                new_body = ClampOrderIn(
+                    wet_positions=body.wet_positions if body.wet_positions is not None
+                    else old["wet_positions"],
+                    ladder_positions=body.ladder_positions if body.ladder_positions is not None
+                    else old["ladder_positions"],
+                    clamps=body.clamps,
+                    target_clamp_id=body.target_clamp_id or old["target_clamp_id"],
+                    objective=body.objective or old["objective"],
+                )
+            except Exception as exc:  # pydantic 校验错误
+                return JSONResponse(status_code=422, content={
+                    "order_id": order_id, "accepted": False, "reason": str(exc),
+                })
+            clamps, diag, objective = validate_before_create(new_body, n_positions)
+            if diag:
+                return JSONResponse(status_code=422, content={
+                    "order_id": order_id, "accepted": False, "reason": "；".join(diag),
+                })
+            wet = set(new_body.wet_positions)
+            ladder = set(new_body.ladder_positions)
+            target_id = new_body.target_clamp_id.strip()
+            clamps_for_solve = clamps
+            snapshot = clamps_snapshot(new_body)
+        else:
+            objective = objective_code(body.objective) if (
+                body is not None and body.objective) else old["objective"]
+            if objective not in OBJECTIVE_LABELS:
+                return JSONResponse(status_code=422, content={
+                    "order_id": order_id, "accepted": False,
+                    "reason": f"未知出单目标 {body.objective!r}，仅支持 total / ladder。",
+                })
+            wet = set(body.wet_positions) if (
+                body is not None and body.wet_positions is not None) \
+                else set(old["wet_positions"])
+            ladder = set(body.ladder_positions) if (
+                body is not None and body.ladder_positions is not None) \
+                else set(old["ladder_positions"])
+            if body is not None and body.target_clamp_id:
+                target_id = body.target_clamp_id.strip()
+            else:
+                target_id = old["target_clamp_id"]
+            clamps_for_solve = current_clamps_from_order(old)
+            snapshot = [
+                {"clamp_id": c.clamp_id, "compatible": list(c.compatible),
+                 "position": c.position}
+                for c in clamps_for_solve
+            ]
+
+        result = plan_clamp_return(
+            clamps_for_solve, wet_positions=wet, ladder_positions=ladder,
+            target_id=target_id, objective=objective, n_positions=n_positions,
+        )
+        if not result.feasible:
+            return JSONResponse(status_code=409, content={
+                "order_id": order_id, "accepted": False, "feasible": False,
+                "reason": "按当前实际夹位重排失败：" + "；".join(result.diagnostics),
+            })
+
+        new_id = new_clamp_order_id()
+        storage.insert_clamp_order(
+            conn,
+            order_id=new_id,
+            job_id=old["job_id"],
+            target_clamp_id=target_id,
+            objective=objective,
+            wet_positions=sorted(wet),
+            ladder_positions=sorted(ladder),
+            clamps_snapshot=snapshot,
+            plan=result.to_steps(),
+            total_actions=result.total_actions,
+            ladder_actions=result.ladder_actions,
+        )
+        storage.touch_job(conn, old["job_id"])
+
+    new_order = storage.get_clamp_order(new_id)
+    assert new_order is not None
+    return JSONResponse(status_code=200, content={
+        "order_id": new_id, "reopened_from": order_id, "job_id": old["job_id"],
+        "accepted": True, "status": STATUS_OPEN, "objective": objective,
+        "total_actions": result.total_actions,
+        "ladder_actions": result.ladder_actions,
+        "order": order_detail(new_order),
+    })
 
 
 if __name__ == "__main__":

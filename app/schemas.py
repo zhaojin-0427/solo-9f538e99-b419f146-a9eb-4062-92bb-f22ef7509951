@@ -248,3 +248,230 @@ class ReportIn(BaseModel):
 
 class DryRunIn(ReportIn):
     """试算请求与报板相同，只是不落任何记录。"""
+
+
+# ---- 还夹单 ---------------------------------------------------------------
+
+class ClampIn(BaseModel):
+    """一把夹具的登记：编号、至多两个可夹板位、当前所在板位（空=空闲）。"""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    clamp_id: str = Field(..., min_length=1, description="夹具编号，同一工单内唯一",
+                          examples=["C1"])
+    compatible: list[int] = Field(
+        ...,
+        description="该夹具能夹的板位，至多两个（从排首 0 开始）；数量由模型校验器统一把关",
+        examples=[[0, 1]],
+    )
+    position: int | None = Field(
+        None, ge=0, description="当前夹在哪个板位；不填或 null 表示当前空闲",
+        examples=[0],
+    )
+
+    @model_validator(mode="after")
+    def _check_limits(self) -> "ClampIn":
+        # 收敛成统一中文 reason，避免 422 只返回 pydantic 英文字段错误
+        if len(self.compatible) > 2:
+            raise ValueError(
+                f"夹具 {self.clamp_id} 登记了 {len(self.compatible)} 个可夹板位，"
+                "一把夹具至多登记两个板位。"
+            )
+        if len(set(self.compatible)) != len(self.compatible):
+            raise ValueError(
+                f"夹具 {self.clamp_id} 的可夹板位存在重复登记：{list(self.compatible)}。"
+            )
+        return self
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_clamp(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        cid = _pick(data, "clamp_id", "clampId", "id", "夹具编号", "夹具号", "编号")
+        if cid is not None:
+            out["clamp_id"] = str(cid)
+        comp = _pick(
+            data, "compatible", "compatible_positions", "positions", "can_hold",
+            "可夹板位", "能夹板位", "可夹位", "适用板位",
+        )
+        if comp is not None:
+            if not isinstance(comp, (list, tuple)):
+                raise ValueError("compatible（可夹板位）必须是数组，至多两个板位")
+            out["compatible"] = list(comp)
+        pos = _pick(
+            data, "position", "current_position", "at", "当前板位", "所在板位",
+            "现在夹在哪", "夹位", "位置",
+        )
+        if pos is not None:
+            out["position"] = pos
+        else:
+            out.setdefault("position", None)
+        return out
+
+
+class ClampOrderIn(BaseModel):
+    """创建还夹单的请求体。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    wet_positions: list[int] = Field(
+        ..., min_length=1,
+        description="工长标出的未干板位（胶没干，每步做完仍至少有一把夹具夹着）",
+        examples=[[0, 1]],
+    )
+    ladder_positions: list[int] = Field(
+        default_factory=list,
+        description="需要登梯才能作业的板位；其上的每次夹/卸都计入登梯夹卸次数",
+        examples=[[1]],
+    )
+    clamps: list[ClampIn] = Field(
+        ..., min_length=1,
+        description="至多 8 把夹具的登记（1..8 的数量由模型校验器统一把关）",
+    )
+    target_clamp_id: str = Field(
+        ..., min_length=1, description="指定要归还的那把【在用】夹具编号", examples=["C1"],
+    )
+    objective: str = Field(
+        "total",
+        description="出单目标：total=夹卸总次数最少（并列取登梯少）；"
+        "ladder=登梯板位夹卸次数最少（并列取总次数少）",
+        examples=["total"],
+    )
+
+    @model_validator(mode="after")
+    def _check_clamp_count(self) -> "ClampOrderIn":
+        if not 1 <= len(self.clamps) <= 8:
+            raise ValueError(
+                f"夹具数量须在 1..8 把之间，实得 {len(self.clamps)} 把。"
+            )
+        ids = [c.clamp_id for c in self.clamps]
+        if len(set(ids)) != len(ids):
+            dup = sorted({x for x in ids if ids.count(x) > 1})
+            raise ValueError(
+                f"夹具编号重复：{', '.join(dup)}；同一工单内夹具编号必须唯一。"
+            )
+        return self
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_order(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        wet = _pick(
+            data, "wet_positions", "wet", "wet_boards", "未干板位", "未干位", "湿板位",
+        )
+        if wet is not None:
+            out["wet_positions"] = wet
+        ladder = _pick(
+            data, "ladder_positions", "ladder", "high_positions", "登梯板位", "登梯位",
+            "需登梯板位",
+        )
+        if ladder is not None:
+            out["ladder_positions"] = ladder
+        clamps = _pick(
+            data, "clamps", "clamp_list", "fixtures", "夹具", "夹具列表", "夹具登记",
+        )
+        if clamps is not None:
+            out["clamps"] = clamps
+        target = _pick(
+            data, "target_clamp_id", "targetClampId", "target", "target_clamp",
+            "目标夹具", "归还夹具", "还夹", "目标夹具编号",
+        )
+        if target is not None:
+            out["target_clamp_id"] = str(target)
+        obj = _pick(
+            data, "objective", "optimize", "goal", "出单目标", "目标", "优化目标",
+        )
+        if obj is not None:
+            out["objective"] = obj
+        return out
+
+
+class ClampActionIn(BaseModel):
+    """凭单逐步回报完成的动作（按清单序号回报；重报只记一次）。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    step_no: int = Field(..., ge=1, description="清单上的动作序号（从 1 开始）", examples=[1])
+    reporter: str | None = Field(
+        None, description="回报人/工位，如“登梯工”", examples=["登梯工"],
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_action(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        step = _pick(
+            data, "step_no", "step", "seq", "sequence", "序号", "步号", "步骤号", "第几步",
+        )
+        if step is not None:
+            out["step_no"] = step
+        rep = _pick(
+            data, "reporter", "worker", "report_by", "回报人", "工人", "工位", "报告人",
+        )
+        if rep is not None:
+            out["reporter"] = str(rep)
+        return out
+
+
+class ClampAbortIn(BaseModel):
+    """中止还夹单：保留已回报夹位，旧单不能再推进。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    reason: str | None = Field(
+        None, description="中止原因（可选），会记在存单上", examples=["下一排临时改期"],
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_abort(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        reason = _pick(data, "reason", "why", "note", "原因", "中止原因", "备注")
+        if reason is not None:
+            out["reason"] = str(reason)
+        return out
+
+
+class ClampReopenIn(BaseModel):
+    """重开还夹单的可选请求体：不填则按原单实际夹位与原参数重排。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    wet_positions: list[int] | None = Field(None, description="不给则沿用原单未干板位")
+    ladder_positions: list[int] | None = Field(None, description="不给则沿用原单登梯板位")
+    clamps: list[ClampIn] | None = Field(
+        None, description="不给则按原单保留的实际夹位；给了则整体替换夹具登记",
+    )
+    target_clamp_id: str | None = Field(None, description="不给则沿用原目标夹具")
+    objective: str | None = Field(None, description="不给则沿用原出单目标；可改 total/ladder")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_reopen(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        wet = _pick(data, "wet_positions", "wet", "未干板位", "未干位")
+        if wet is not None:
+            out["wet_positions"] = wet
+        ladder = _pick(data, "ladder_positions", "ladder", "登梯板位", "登梯位")
+        if ladder is not None:
+            out["ladder_positions"] = ladder
+        clamps = _pick(data, "clamps", "clamp_list", "fixtures", "夹具", "夹具列表")
+        if clamps is not None:
+            out["clamps"] = clamps
+        target = _pick(data, "target_clamp_id", "target", "目标夹具", "归还夹具")
+        if target is not None:
+            out["target_clamp_id"] = str(target)
+        obj = _pick(data, "objective", "optimize", "goal", "出单目标", "目标")
+        if obj is not None:
+            out["objective"] = obj
+        return out
